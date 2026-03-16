@@ -171,9 +171,20 @@ kubectl apply -k config/default
 
 ## Deployment Flow
 
-### Step 1: Define StormService for Qwen3-omni
+This section uses **prefill-decode disaggregation** as the example to clearly show how multiple roles work through the controller hierarchy.
 
-User creates a YAML manifest:
+### Why Disaggregation?
+
+In a standard single-role deployment all pods do both prefill (processing input tokens) and decode (generating output tokens). In disaggregated inference these two phases run on separate pods because they have different hardware needs:
+
+- **Prefill pods**: compute-intensive (processes the full prompt in one shot)
+- **Decode pods**: memory-bandwidth-intensive (generates tokens one at a time)
+
+Separating them allows independent scaling and better GPU utilization.
+
+### Step 1: Define StormService with Two Roles
+
+User creates a YAML manifest with a `prefill` role (2 replicas) and a `decode` role (4 replicas):
 
 ```yaml
 apiVersion: orchestration.aibrix.ai/v1alpha1
@@ -182,8 +193,6 @@ metadata:
   name: qwen3-omni-service
   namespace: default
 spec:
-  replicas: 10  # Number of model replicas
-  stateful: true
   selector:
     matchLabels:
       app: qwen3-omni
@@ -193,48 +202,75 @@ spec:
         app: qwen3-omni
     spec:
       roles:
-        - name: inference
-          replicas: 10
-          stateful: true
+        # Role 1: Prefill — processes input prompt, produces KV cache
+        - name: prefill
+          replicas: 2
+          upgradeOrder: 2        # updated second during rollouts
+          stateful: false        # stateless, compute-focused
           template:
             metadata:
               labels:
                 model.aibrix.ai/name: qwen3-omni
                 model.aibrix.ai/port: "8000"
                 model.aibrix.ai/engine: vllm
+                role-name: prefill
             spec:
               containers:
                 - name: vllm
                   image: vllm/vllm-openai:latest
-                  command: ["vllm", "serve"]
                   args:
                     - "--model"
                     - "/models/Qwen3-Omni"
-                    - "--served-model-name"
-                    - "qwen3-omni"
+                    - "--kv-transfer-role"
+                    - "producer"   # sends KV cache to decode pods
                     - "--port"
                     - "8000"
-                    - "--trust-remote-code"
-                  ports:
-                    - containerPort: 8000
-                      name: http
                   resources:
                     limits:
-                      nvidia.com/gpu: 1
-                  volumeMounts:
-                    - name: model-storage
-                      mountPath: /models
+                      nvidia.com/gpu: 1  # compute GPU (e.g., A100)
                 - name: runtime
                   image: aibrix/runtime:latest
                   env:
-                    - name: AIBRIX_MODEL_PATH
-                      value: "/models/Qwen3-Omni"
                     - name: AIBRIX_MODEL_SOURCE
                       value: "huggingface://Qwen/Qwen3-Omni"
-              volumes:
-                - name: model-storage
-                  emptyDir: {}
+
+        # Role 2: Decode — consumes KV cache, generates output tokens
+        - name: decode
+          replicas: 4
+          upgradeOrder: 1        # updated first during rollouts
+          stateful: true         # stateful, maintains KV cache state
+          template:
+            metadata:
+              labels:
+                model.aibrix.ai/name: qwen3-omni
+                model.aibrix.ai/port: "8000"
+                model.aibrix.ai/engine: vllm
+                role-name: decode
+            spec:
+              containers:
+                - name: vllm
+                  image: vllm/vllm-openai:latest
+                  args:
+                    - "--model"
+                    - "/models/Qwen3-Omni"
+                    - "--kv-transfer-role"
+                    - "consumer"   # receives KV cache from prefill pods
+                    - "--port"
+                    - "8000"
+                  resources:
+                    limits:
+                      nvidia.com/gpu: 1  # memory GPU (e.g., L40S)
+                - name: runtime
+                  image: aibrix/runtime:latest
+                  env:
+                    - name: AIBRIX_MODEL_SOURCE
+                      value: "huggingface://Qwen/Qwen3-Omni"
 ```
+
+Key differences between the two roles:
+- Different `--kv-transfer-role` args (producer vs consumer)
+- Different `upgradeOrder` (decode=1 means it updates before prefill)
+- Different `stateful` flag (decode pods maintain identity for KV state)
 
 ### Step 2: Apply Configuration
 
@@ -244,59 +280,104 @@ kubectl apply -f qwen3-omni-service.yaml
 
 ### Step 3: Controller Reconciliation Chain
 
+The full resource tree that gets created:
+
+```
+StormService: qwen3-omni-service
+└── RoleSet: qwen3-omni-roleset-abc          ← one RoleSet holds both roles
+        ├── PodSet: qwen3-omni-prefill        ← one PodSet per role
+        │       ├── Pod: qwen3-omni-prefill-0
+        │       └── Pod: qwen3-omni-prefill-1
+        └── PodSet: qwen3-omni-decode
+                ├── Pod: qwen3-omni-decode-0
+                ├── Pod: qwen3-omni-decode-1
+                ├── Pod: qwen3-omni-decode-2
+                └── Pod: qwen3-omni-decode-3
+```
+
 #### 3.1 StormService Controller (`pkg/controller/stormservice/`)
 
 **Triggered**: StormService created event
 
 **Actions**:
 1. Validates the StormService spec
-2. Creates/updates a **RoleSet** resource for the "inference" role
-3. Sets ownership references (RoleSet → StormService)
-4. Updates StormService status with current state
+2. Creates one **RoleSet** resource containing **both** roles (prefill + decode)
+3. Sets ownership reference (RoleSet → StormService)
+4. Updates StormService status
+
+The StormService creates a single RoleSet, not one per role. The RoleSet is the unit of one deployment version — during a rolling update StormService may temporarily have two RoleSets (old version + new version).
 
 **Code Path**:
-- `pkg/controller/stormservice/sync.go` - Main reconciliation logic
-- Creates RoleSet with spec from StormService template
+- `pkg/controller/stormservice/sync.go` — main reconciliation
+- `pkg/controller/stormservice/rolesetoperations.go` — RoleSet creation
 
 #### 3.2 RoleSet Controller (`pkg/controller/roleset/`)
 
 **Triggered**: RoleSet created event
 
 **Actions**:
-1. Reads RoleSet spec (replicas=10, role=inference)
-2. Creates a **PodSet** resource
-3. Configures pod template with:
-   - vLLM container configuration
-   - AI Runtime sidecar
-   - Model labels for routing
-   - Resource requests (GPU)
-4. Sets ownership (PodSet → RoleSet)
-5. Updates RoleSet status
+1. Reads the RoleSet spec — sees **two** roles: `prefill` (replicas=2) and `decode` (replicas=4)
+2. Creates **one PodSet per role**:
+   - PodSet `qwen3-omni-prefill` with replicas=2, prefill pod template
+   - PodSet `qwen3-omni-decode` with replicas=4, decode pod template
+3. Creates a **PodGroup** spanning both roles for gang scheduling — ensures all 6 pods (2+4) are scheduled together; if the cluster can only place 5, none start
+4. Sets ownership (PodSets → RoleSet)
+5. Updates RoleSet status aggregated from both PodSets
+
+This is why RoleSet exists as a separate layer: it is the only component that sees all roles together and can coordinate across them (gang scheduling, update ordering).
 
 **Code Path**:
-- `pkg/controller/roleset/` - Creates and manages PodSet lifecycle
+- `pkg/controller/roleset/sync.go` — creates PodSets per role
+- `pkg/controller/roleset/rolling.go` — `RollingManagerSequential` sorts by `upgradeOrder`
 
-#### 3.3 PodSet Controller (`pkg/controller/podset/`)
+#### 3.3a PodSet Controller — Prefill (`pkg/controller/podset/`)
 
-**Triggered**: PodSet created event
+**Triggered**: PodSet `qwen3-omni-prefill` created event
 
 **Actions**:
-1. Reads PodSet spec
-2. Creates 10 actual Kubernetes **Pods** with names like:
-   - `qwen3-omni-inference-0`
-   - `qwen3-omni-inference-1`
-   - ...
-   - `qwen3-omni-inference-9`
-3. Each pod includes:
-   - vLLM container
-   - AI Runtime sidecar container
-   - Shared volumes for model storage
-   - Labels: `model.aibrix.ai/name=qwen3-omni`, `model.aibrix.ai/engine=vllm`
-4. Monitors pod health and readiness
-5. Updates PodSet status
+1. Reads PodSet spec (replicas=2, prefill pod template)
+2. Creates 2 prefill pods:
+   - `qwen3-omni-prefill-0`
+   - `qwen3-omni-prefill-1`
+3. Each pod gets injected env vars:
+   ```
+   ROLE_NAME=prefill
+   ROLE_REPLICA_INDEX=0   # or 1
+   STORM_SERVICE_NAME=qwen3-omni-service
+   ```
+4. Monitors readiness, updates PodSet status
 
-**Code Path**:
-- `pkg/controller/podset/` - Creates actual pods
+The PodSet controller only knows about its own role's pods. It has no knowledge of decode pods.
+
+#### 3.3b PodSet Controller — Decode (`pkg/controller/podset/`)
+
+**Triggered**: PodSet `qwen3-omni-decode` created event
+
+**Actions**:
+1. Reads PodSet spec (replicas=4, decode pod template)
+2. Creates 4 decode pods:
+   - `qwen3-omni-decode-0`
+   - `qwen3-omni-decode-1`
+   - `qwen3-omni-decode-2`
+   - `qwen3-omni-decode-3`
+3. Each pod gets injected env vars:
+   ```
+   ROLE_NAME=decode
+   ROLE_REPLICA_INDEX=0   # through 3
+   STORM_SERVICE_NAME=qwen3-omni-service
+   ```
+4. Monitors readiness, updates PodSet status
+
+3.3a and 3.3b run **concurrently** — there is no ordering between PodSet controllers. Ordering only applies at the RoleSet level during **updates** (via `upgradeOrder`), not during initial creation.
+
+### Responsibility Split Summary
+
+| Layer | Sees | Responsible For |
+|-------|------|-----------------|
+| StormService | All RoleSets (versions) | Version lifecycle, update strategy |
+| RoleSet | All roles (prefill + decode) | Cross-role coordination, gang scheduling, update ordering |
+| PodSet (prefill) | Only prefill pods | Prefill pod lifecycle |
+| PodSet (decode) | Only decode pods | Decode pod lifecycle |
 
 ### Step 4: Pod Initialization Sequence
 
@@ -944,6 +1025,7 @@ func Route(request *Request, pods []*Pod) *Pod {
 }
 ```
 
+<!-- TODO:detail -->
 ### Scenario 2: LoRA Adapters
 
 **ModelAdapter Definition**:
@@ -965,6 +1047,7 @@ spec:
 - Injects into vLLM via API
 - Updates routing metadata
 
+<!-- TODO: detail -->
 ### Scenario 3: Distributed KV Cache
 
 **KVCache Definition**:
